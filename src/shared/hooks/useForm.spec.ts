@@ -196,7 +196,11 @@ describe('useForm', () => {
     it('não estoura ao validar o formulário', () => {
       const { result } = renderHook(() => useForm(initialValues, soEmail));
 
-      expect(() => act(() => void result.current.validateForm())).not.toThrow();
+      expect(() =>
+        act(() => {
+          result.current.validateForm();
+        }),
+      ).not.toThrow();
     });
 
     it('considera válido o campo que ninguém mandou validar', () => {
