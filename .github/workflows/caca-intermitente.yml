@@ -1,0 +1,167 @@
+# Caca a falha intermitente da suite de testes.
+#
+# Nao e um portao de merge: nao roda em push nem em pull_request. E uma
+# ferramenta de diagnostico, disparada na mao, para capturar a MENSAGEM REAL de
+# uma falha que acontece ~1 em 5 execucoes. Sem a mensagem, qualquer correcao e
+# chute.
+#
+# Por que CI e nao a maquina local: o ganho aqui e paralelismo de runners. Um
+# disparo padrao roda 80 suites completas (8 jobs x 10 repeticoes) em maquinas
+# independentes. Reproduzir isso local levaria mais de uma hora de CPU travada.
+#
+# Duas dimensoes de busca, porque sao bugs diferentes:
+#
+#   - modo "paralelo": workers concorrentes, como `npx jest` roda na maquina do
+#     dev. Pega corrida entre arquivos de teste e timer real que escapa do act().
+#   - modo "serial": `--runInBand`, exatamente como o job "Testes" do ci.yml.
+#     Todos os arquivos dividem UM processo em sequencia, entao pega vazamento
+#     de estado global e dependencia de ordem entre arquivos.
+#
+# E `--randomize`, que embaralha a ordem dos testes DENTRO de cada arquivo com
+# uma semente diferente por rodada. Repetir a mesma ordem 80 vezes so encontra
+# flake temporal; embaralhar encontra tambem flake de ordem. Toda falha registra
+# a semente que a produziu, entao da para reproduzir com
+# `npx jest --randomize --seed <n>`.
+#
+# Quando a falha for capturada e corrigida, apague este arquivo.
+
+name: Caca intermitente
+
+on:
+  workflow_dispatch:
+    inputs:
+      repeticoes:
+        description: 'Suites completas por job (8 jobs em paralelo)'
+        required: false
+        default: '10'
+      embaralhar:
+        description: 'Embaralhar a ordem dos testes dentro de cada arquivo'
+        type: boolean
+        required: false
+        default: true
+      alvo:
+        description: 'Caminho de teste a filtrar (vazio = suite inteira)'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  caca:
+    name: ${{ matrix.modo }} lote ${{ matrix.lote }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+
+    strategy:
+      # Sem fail-fast: uma falha nao pode cancelar os outros jobs. Quanto mais
+      # amostras da mesma falha, mais facil separar causa de coincidencia.
+      fail-fast: false
+      matrix:
+        modo: [paralelo, serial]
+        lote: [1, 2, 3, 4]
+
+    steps:
+      - name: Checkout do codigo
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          submodules: false
+
+      - name: Configura Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+
+      - name: Instala dependencias
+        run: npm ci
+
+      - name: Repete a suite ate falhar
+        id: repete
+        env:
+          REPETICOES: ${{ inputs.repeticoes }}
+          MODO: ${{ matrix.modo }}
+          LOTE: ${{ matrix.lote }}
+          EMBARALHAR: ${{ inputs.embaralhar }}
+          ALVO: ${{ inputs.alvo }}
+        run: |
+          set -u
+          mkdir -p falhas
+
+          if [ "$MODO" = "serial" ]; then
+            modo_flag="--runInBand"
+          else
+            modo_flag="--maxWorkers=100%"
+          fi
+
+          if [ "$EMBARALHAR" = "true" ]; then
+            embaralha="--randomize"
+          else
+            embaralha=""
+          fi
+
+          falhas=0
+          for i in $(seq 1 "$REPETICOES"); do
+            # Semente unica por (modo, lote, rodada), para nenhuma das 80
+            # execucoes repetir a ordem de outra.
+            semente=$(( ($LOTE * 100000) + (i * 97) ))
+            log="rodada-$i.log"
+
+            echo "::group::rodada $i de $REPETICOES (semente $semente)"
+            if npx jest $modo_flag $embaralha --seed "$semente" --showSeed --ci $ALVO > "$log" 2>&1; then
+              grep -E '^Tests:' "$log" || true
+              echo "rodada $i: verde"
+            else
+              falhas=$(( falhas + 1 ))
+              cp "$log" "falhas/${MODO}-lote${LOTE}-rodada${i}-semente${semente}.log"
+              echo "rodada $i: FALHOU (semente $semente)"
+              grep -E '^(Tests|Test Suites):' "$log" || true
+            fi
+            echo "::endgroup::"
+          done
+
+          echo "falhas=$falhas" >> "$GITHUB_OUTPUT"
+          echo "$falhas falha(s) em $REPETICOES rodadas no modo $MODO (lote $LOTE)"
+
+      - name: Publica a mensagem da falha
+        if: always() && steps.repete.outputs.falhas != '0'
+        env:
+          MODO: ${{ matrix.modo }}
+          LOTE: ${{ matrix.lote }}
+        run: |
+          set -u
+          {
+            echo "## ${MODO} / lote ${LOTE}: ${{ steps.repete.outputs.falhas }} falha(s)"
+            echo
+            for f in falhas/*.log; do
+              [ -e "$f" ] || continue
+              semente=$(echo "$f" | sed 's/.*semente\([0-9]*\)\.log/\1/')
+              echo "<details><summary>$(basename "$f")</summary>"
+              echo
+              echo "Reproduzir: \`npx jest --randomize --seed ${semente}\`"
+              echo
+              echo '```'
+              # Do primeiro marcador de falha ate o fim, limitado para o resumo
+              # nao estourar o limite de 1 MiB do GitHub.
+              sed -n '/●/,$p' "$f" | head -150
+              echo '```'
+              echo
+              echo "</details>"
+              echo
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Guarda os logs das falhas
+        if: always() && steps.repete.outputs.falhas != '0'
+        uses: actions/upload-artifact@v4
+        with:
+          name: falhas-${{ matrix.modo }}-lote${{ matrix.lote }}
+          path: falhas/
+          retention-days: 14
+
+      - name: Falha o job se houve intermitente
+        if: always() && steps.repete.outputs.falhas != '0'
+        run: |
+          echo "Capturada(s) ${{ steps.repete.outputs.falhas }} falha(s). Veja o resumo do job."
+          exit 1
