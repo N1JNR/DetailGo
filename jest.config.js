@@ -23,6 +23,13 @@ module.exports = {
     '!src/**/*.spec.{ts,tsx}',
     '!src/**/*.d.ts',
     '!src/**/*.types.ts',
+    // `*.types.ts` não casa com um arquivo chamado só `types.ts`, e
+    // `src/app/types.ts` é só declaração de tipo: compila para nada, então
+    // aparecia eternamente como 0% sem haver linha nenhuma para cobrir.
+    '!src/**/types.ts',
+    // Só declaram constantes de configuração. Testá-las seria afirmar que uma
+    // string é igual a ela mesma.
+    '!src/shared/config/secrets*.ts',
     '!src/**/index.ts',
   ],
   coverageReporters: ['text', 'text-summary', 'html'],
@@ -34,10 +41,19 @@ module.exports = {
   // Cobertura em 15/10/2026: 96.12 stmts · 86.37 branch · 95.17 func · 97.30 lines
   coverageThreshold: {
     global: {
-      statements: 95,
-      branches: 85,
-      functions: 94,
-      lines: 96,
+      statements: 96,
+      branches: 88,
+      functions: 96,
+      lines: 97,
     },
   },
+  // O padrão do Jest são 5s por teste, medidos numa máquina ociosa. O primeiro
+  // teste do AppointmentScreen leva 547ms sozinho — mas com a suíte inteira em
+  // paralelo mais a instrumentação de cobertura, já estourou os 5s e derrubou o
+  // CI sem haver defeito nenhum no código.
+  //
+  // 15s não esconde travamento: um teste que de fato pendura continua falhando,
+  // só que depois de 15s em vez de 5s. O que isto remove é a falha por disputa
+  // de CPU, que não diz nada sobre o app.
+  testTimeout: 15000,
 };
